@@ -89,6 +89,12 @@ class Miniaturas {
 
   iniciar(atraso = 45000) {
     if (this.ativo) return;
+    // No Linux o gerenciador de arquivos (Nautilus, Thunar, Dolphin) gera as miniaturas sozinho pelo
+    // GIO quando a pasta é aberta — não existe um "cache do Windows" para pré-aquecer.
+    if (process.platform !== 'win32') {
+      if (!this._avisouLinux) { this._avisouLinux = true; this.log('Thumbnails: handled by the file manager on this system.'); }
+      return;
+    }
     this.ativo = true;
     clearTimeout(this._t1);
     this._t1 = setTimeout(() => this._ciclo(), atraso);
@@ -106,7 +112,7 @@ class Miniaturas {
   _matar() {
     const p = this.proc;
     this.proc = null;
-    if (p && p.pid) { try { p.kill(); } catch {} spawn('taskkill', ['/PID', String(p.pid), '/T', '/F'], { windowsHide: true }).on('error', () => {}); }
+    if (p && p.pid) { try { p.kill(); } catch {} if (process.platform === 'win32') spawn('taskkill', ['/PID', String(p.pid), '/T', '/F'], { windowsHide: true }).on('error', () => {}); }
   }
 
   /** Pasta aberta agora: os arquivos dela passam na frente. */

@@ -1,12 +1,13 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, Tray, Menu, shell, safeStorage, nativeImage, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, shell, safeStorage, nativeImage, dialog, Notification } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
+const { execFile } = require('child_process');
 const { Engine } = require('./src/engine');
 const { validarChave } = require('./src/telegram');
-const { spawn } = require('child_process');
-const { winfspInstalled } = require('./src/mount');
+const { pontoPadrao, acharBinario } = require('./src/mount');
 const atualizacao = require('./src/atualizacao');
 
 // The public build ships without an app key, so it keeps its own data folder: it can sit next
@@ -22,9 +23,12 @@ const portableDir = process.env.PORTABLE_EXECUTABLE_DIR;
 const dataDir = portableDir ? path.join(portableDir, 'Tele2Drive-dados') : path.join(app.getPath('userData'), 'dados');
 fs.mkdirSync(dataDir, { recursive: true });
 const configFile = path.join(dataDir, 'config.json');
-const rclonePath = app.isPackaged ? path.join(process.resourcesPath, 'vendor', 'rclone.exe') : path.join(__dirname, 'vendor', 'rclone.exe');
-const iconPath = path.join(__dirname, 'assets', 'icon.ico');
-const winfspMsi = app.isPackaged ? path.join(process.resourcesPath, 'vendor', 'winfsp.msi') : path.join(__dirname, 'vendor', 'winfsp.msi');
+// rclone: usa o binário que vem junto (vendor/rclone) e, se não existir, o do sistema (pacman -S rclone).
+const rcloneEmpacotado = app.isPackaged ? path.join(process.resourcesPath, 'vendor', 'rclone') : path.join(__dirname, 'vendor', 'rclone');
+const rclonePath = fs.existsSync(rcloneEmpacotado) ? rcloneEmpacotado : acharBinario('rclone');
+// o AppImage/deb precisa manter o bit de execução; garante mesmo se o empacotador perder
+if (rclonePath && rclonePath === rcloneEmpacotado) { try { fs.chmodSync(rclonePath, 0o755); } catch {} }
+const iconPath = path.join(__dirname, 'assets', 'icon.png');
 
 // ---------- Config com segredos cifrados (safeStorage / DPAPI do Windows) ----------
 // Login salvo à prova de falhas:
@@ -110,14 +114,35 @@ let config = {};
 
 function send(ch, data) { if (win && !win.isDestroyed()) win.webContents.send(ch, data); }
 
-function createWindow() {
+/**
+ * Existe algum "host" de bandeja nesta sessão? No GNOME puro não existe: sem a extensão
+ * "AppIndicator and KStatusNotifierItem Support" nenhum ícone de bandeja é desenhado — o app
+ * ficaria rodando invisível e sem jeito de fechar. Aqui perguntamos ao D-Bus se o watcher tem dono.
+ */
+let bandejaCache = null;
+function temBandeja() {
+  if (bandejaCache !== null) return Promise.resolve(bandejaCache);
+  const nomes = ['org.kde.StatusNotifierWatcher', 'org.x.StatusNotifierWatcher'];
+  const consulta = (nome) => new Promise((resolve) => {
+    execFile('gdbus', ['call', '--session', '--dest', 'org.freedesktop.DBus',
+      '--object-path', '/org/freedesktop/DBus', '--method', 'org.freedesktop.DBus.NameHasOwner', nome],
+    { timeout: 3000 }, (err, out) => resolve(!err && /true/.test(String(out))));
+  });
+  return Promise.all(nomes.map(consulta)).then((r) => {
+    bandejaCache = r.some(Boolean);
+    if (!bandejaCache) registrar('tray: no StatusNotifier host in this session (no tray icon will be drawn)');
+    return bandejaCache;
+  });
+}
+
+function createWindow(mostrar = !process.argv.includes('--oculto')) {
   win = new BrowserWindow({
     width: 1040, height: 700, minWidth: 760, minHeight: 540,
     backgroundColor: '#070b12',
     title: 'Tele2Drive',
     icon: iconPath,
     autoHideMenuBar: true,
-    show: !process.argv.includes('--oculto'),
+    show: mostrar,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
@@ -138,56 +163,58 @@ function createWindow() {
   win.on('close', (e) => {
     if (quitting) return;
     e.preventDefault();
-    win.hide();
-    if (!config.trayHintShown && tray) {
-      tray.displayBalloon({ title: 'Tele2Drive', content: 'Still running here in the tray. The drive stays mounted.', iconType: 'info' });
-      config.trayHintShown = true; saveConfig(config);
-    }
+    temBandeja().then((tem) => {
+      // Sem ícone de bandeja, esconder a janela deixaria o app rodando sem nenhum jeito de
+      // alcançá-lo (foi o que aconteceu no GNOME sem a extensão AppIndicator): fecha de verdade.
+      if (!tem) { quitApp(); return; }
+      win.hide();
+      if (!config.trayHintShown && tray) {
+        if (process.platform === 'win32') tray.displayBalloon({ title: 'Tele2Drive', content: 'Still running here in the tray. The drive stays mounted.', iconType: 'info' });
+        else new Notification({ title: 'Tele2Drive', body: 'Still running in the tray. The drive stays mounted. Use "Quit" in the tray menu to close it.' }).show();
+        config.trayHintShown = true; saveConfig(config);
+      }
+    });
   });
 }
 
 function updateTray(state) {
   if (!tray) return;
   const m = state && state.mounted;
-  tray.setToolTip(m ? `Tele2Drive — drive ${m.letter}: mounted` : 'Tele2Drive');
+  tray.setToolTip(m ? `Tele2Drive — mounted at ${m.ponto}` : 'Tele2Drive');
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'Open Tele2Drive', click: () => { win.show(); win.focus(); } },
-    m ? { label: `Open drive ${m.letter}:`, click: () => shell.openPath(`${m.letter}:\\`) } : { label: 'Mount drive', enabled: state && state.status === 'conectado', click: () => doMount() },
+    m ? { label: 'Open drive folder', click: () => shell.openPath(m.ponto) } : { label: 'Mount drive', enabled: state && state.status === 'conectado', click: () => doMount() },
     m ? { label: 'Unmount', click: () => engine.unmount() } : { type: 'separator' },
     { type: 'separator' },
     { label: 'Quit', click: () => quitApp() },
   ]));
 }
 
-// ---------- WinFsp (vem junto no app): sem ele a unidade fica limitada a arquivos de 50 MB ----------
-let instalandoWinfsp = null;
-function instalarWinfsp() {
-  if (winfspInstalled()) return Promise.resolve(true);
-  if (!fs.existsSync(winfspMsi)) return Promise.resolve(false);
-  if (instalandoWinfsp) return instalandoWinfsp;
-  engine.log('Installing WinFsp (drive component). Confirm the Windows prompt...');
-  instalandoWinfsp = new Promise((resolve) => {
-    const p = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'msiexec.exe'), ['/i', winfspMsi, '/passive', '/norestart'], { windowsHide: false });
-    p.on('error', () => resolve(-1));
-    p.on('exit', (code) => resolve(code));
-  }).then((code) => {
-    const ok = winfspInstalled();
-    engine.log(ok ? 'WinFsp installed: the drive has no size limit.' : `WinFsp was not installed (code ${code}). The drive will run in limited mode.`);
-    instalandoWinfsp = null;
-    engine._emit();
-    return ok;
-  });
-  return instalandoWinfsp;
+// ---------- Iniciar com o sistema (autostart do freedesktop) ----------
+const arqAutostart = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'autostart', 'tele2drive.desktop');
+const autostartAtivo = () => { try { return fs.existsSync(arqAutostart); } catch { return false; } };
+function definirAutostart(ligado) {
+  if (!ligado) { try { fs.rmSync(arqAutostart, { force: true }); } catch {} return; }
+  // num AppImage o executável é a própria imagem, não o binário dentro dela
+  const exe = process.env.APPIMAGE || process.execPath;
+  try {
+    fs.mkdirSync(path.dirname(arqAutostart), { recursive: true });
+    fs.writeFileSync(arqAutostart, [
+      '[Desktop Entry]',
+      'Type=Application',
+      'Name=Tele2Drive',
+      `Exec="${exe}" --oculto`,
+      'Terminal=false',
+      'X-GNOME-Autostart-enabled=true',
+      'Comment=Telegram as a drive',
+      '',
+    ].join('\n'));
+  } catch (e) { registrar(`autostart: ${e.message}`); }
 }
 
-async function doMount(letter) {
-  if (engine.mounter.letter) return engine.state();
-  // primeira montagem sem WinFsp: instala sozinho (uma vez; depois só pelo botão)
-  if (!winfspInstalled() && !config.winfspPerguntado) {
-    config.winfspPerguntado = true; saveConfig(config);
-    await instalarWinfsp();
-  }
-  try { return await engine.mount(letter); }
+async function doMount(ponto) {
+  if (engine.mounter.ponto) return engine.state();
+  try { return await engine.mount(ponto); }
   catch (e) { engine.log('Error mounting:', e.message); throw e; }
 }
 
@@ -202,6 +229,18 @@ async function quitApp() {
   app.quit();
 }
 
+// Encerramento por sinal (logout, systemd, kill): desmonta antes de sair, senão a pasta fica presa.
+let encerrando = false;
+async function encerrarPorSinal() {
+  if (encerrando) return;
+  encerrando = true;
+  quitting = true;
+  try { await engine.shutdown(); } catch {}
+  app.exit(0);
+}
+process.on('SIGINT', encerrarPorSinal);
+process.on('SIGTERM', encerrarPorSinal);
+
 app.whenReady().then(async () => {
   app.setAppUserModelId('com.dimzfrantic.tele2drive');
   config = loadConfig();
@@ -212,18 +251,21 @@ app.whenReady().then(async () => {
     onState: (s) => { send('estado', s); updateTray(s); },
   });
   // depois de qualquer login (QR, telefone ou reconexão) monta a unidade sozinho
-  engine.onLoggedIn = () => { if (config.autoMount !== false) doMount().then(() => engine.refreshLetters()).catch(() => {}); };
-  createWindow();
+  engine.onLoggedIn = () => { if (config.autoMount !== false) doMount().then(() => engine.refreshPonto()).catch(() => {}); };
+  // sem bandeja o "--oculto" deixaria o app invisível: nesse caso a janela abre normalmente
+  const comBandeja = await temBandeja();
+  if (!comBandeja) engine.log('No tray icon on this desktop (GNOME needs the AppIndicator extension). Closing the window will quit the app.');
+  createWindow(comBandeja ? !process.argv.includes('--oculto') : true);
   tray = new Tray(nativeImage.createFromPath(iconPath));
   tray.on('click', () => { win.show(); win.focus(); });
   updateTray(engine.state());
-  engine.refreshLetters();
+  engine.refreshPonto();
 
   // reconecta sozinho e monta se estava configurado
   try {
     await engine.resume();
   } catch (e) { engine.log('Did not reconnect:', e.message); }
-  engine.refreshLetters();
+  engine.refreshPonto();
 });
 
 app.on('second-instance', () => { if (win) { win.show(); win.focus(); } });
@@ -257,17 +299,23 @@ ipcMain.handle('qrIniciar', wrap(() => { engine.startQr().catch((e) => send('err
 ipcMain.handle('qrCancelar', wrap(() => engine.cancelQr()));
 ipcMain.handle('pararReconexao', wrap(() => engine.pararReconexao()));
 ipcMain.handle('limparPrevias', wrap(() => engine.limparPrevias()));
-ipcMain.handle('montar', wrap((letter) => doMount(letter)));
+ipcMain.handle('montar', wrap((ponto) => doMount(ponto)));
 ipcMain.handle('desmontar', wrap(() => engine.unmount()));
-ipcMain.handle('instalarWinfsp', wrap(async () => {
-  const ok = await instalarWinfsp();
-  if (!ok) throw new Error('WinFsp was not installed. Try again and click "Yes" when Windows asks for permission.');
-  // estava no modo limitado: remonta no modo completo
-  if (engine.mounter.letter && engine.mounter.mode !== 'rclone') { const L = engine.mounter.letter; await engine.unmount(); await doMount(L); }
-  return true;
+ipcMain.handle('abrirUnidade', wrap(() => { if (engine.mounter.ponto) shell.openPath(engine.mounter.ponto); }));
+ipcMain.handle('escolherPonto', wrap(async () => {
+  const r = await dialog.showOpenDialog(win, {
+    title: 'Folder where the drive will be mounted',
+    properties: ['openDirectory', 'createDirectory'],
+    defaultPath: engine.ponto(),
+    buttonLabel: 'Use this folder',
+  });
+  if (r.canceled || !r.filePaths[0]) return null;
+  const p = r.filePaths[0];
+  // uma pasta que já tem arquivos esconderia tudo atrás da montagem
+  const dentro = await fs.promises.readdir(p).catch(() => []);
+  if (dentro.length) throw new Error('That folder is not empty. Pick an empty folder (or create a new one).');
+  return p;
 }));
-ipcMain.handle('abrirUnidade', wrap(() => { if (engine.mounter.letter) shell.openPath(`${engine.mounter.letter}:\\`); }));
-ipcMain.handle('letras', wrap(() => engine.refreshLetters()));
 ipcMain.handle('backup', wrap(() => engine.backupNow()));
 ipcMain.handle('conversas', wrap(() => engine.listarConversas()));
 ipcMain.handle('salvarSync', wrap((o) => engine.salvarSync(o)));
@@ -280,10 +328,9 @@ ipcMain.handle('abrirDados', wrap(() => shell.openPath(dataDir)));
 ipcMain.handle('validarChaveApi', wrap((id, hash) => validarChave(id, hash)));
 ipcMain.handle('salvarChaveApi', wrap((id, hash) => engine.setApiKey(id, hash)));
 ipcMain.handle('limparChaveApi', wrap(() => engine.clearApiKey()));
-const LOGIN_ITEM = { path: process.env.PORTABLE_EXECUTABLE_FILE || process.execPath, args: ['--oculto'] };
 ipcMain.handle('opcoes', wrap(() => ({
   autoMount: config.autoMount !== false,
-  autoStart: app.getLoginItemSettings(LOGIN_ITEM).openAtLogin,
+  autoStart: autostartAtivo(),
   cacheSizeGB: config.cacheSizeGB || 10,
   miniaturas: config.miniaturas !== false,
   modoEnvio: config.modoEnvio === 'cache' ? 'cache' : 'direto',
@@ -296,15 +343,15 @@ ipcMain.handle('salvarOpcoes', wrap(async (o) => {
   if ('autoMount' in o) config.autoMount = !!o.autoMount;
   if ('cacheSizeGB' in o) engine.setCacheSize(o.cacheSizeGB);
   if ('miniaturas' in o) engine.setMiniaturas(o.miniaturas);
-  if ('autoStart' in o) app.setLoginItemSettings({ openAtLogin: !!o.autoStart, ...LOGIN_ITEM });
+  if ('autoStart' in o) definirAutostart(!!o.autoStart);
   saveConfig(config);
   const remontar = engine.setOpcoesCache({ modoEnvio: o.modoEnvio, cachePreviasMB: o.cachePreviasMB, pastaCache: o.pastaCache });
   if (remontar) {
     const ocupado = engine.server && [...engine.server.active.values()].some((a) => a.type === 'enviando');
     if (ocupado) return { remontar: 'depois' };
-    const L = engine.mounter.letter;
+    const alvo = engine.mounter.ponto;
     await engine.unmount();
-    await doMount(L);
+    await doMount(alvo);
     return { remontar: 'feito' };
   }
   return true;
@@ -313,7 +360,8 @@ ipcMain.handle('escolherPastaCache', wrap(async () => {
   const r = await dialog.showOpenDialog(win, { title: 'Tele2Drive cache folder', properties: ['openDirectory', 'createDirectory'], defaultPath: engine._pastaCache() });
   if (r.canceled || !r.filePaths[0]) return null;
   const p = r.filePaths[0];
-  if (engine.mounter.letter && p.toUpperCase().startsWith(engine.mounter.letter + ':')) throw new Error('The cache cannot live inside the Tele2Drive drive itself.');
+  const ponto = engine.mounter.ponto;
+  if (ponto && (p === ponto || p.startsWith(ponto + path.sep))) throw new Error('The cache cannot live inside the Tele2Drive drive itself.');
   return path.join(p, 'Tele2Drive-cache');
 }));
 ipcMain.handle('cifraLigar', wrap((senha) => engine.ligarCifra(senha)));

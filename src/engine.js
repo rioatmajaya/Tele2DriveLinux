@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const { IndexStore } = require('./index-store');
 const { TelegramStorage } = require('./telegram');
 const { DriveServer } = require('./webdav');
-const { Mounter, winfspInstalled, freeLetters, limparCacheAntigo } = require('./mount');
+const { Mounter, fusivelOk, pontoPadrao, limparCacheAntigo } = require('./mount');
 const { lerChaveEmbutida } = require('./chave-api');
 const QRCode = require('qrcode');
 const { importarConversas, mesclarIndices, migrarCategorias, reconciliarMensagensPrincipal } = require('./sync');
@@ -30,7 +30,7 @@ class Engine {
    * @param {string} o.dataDir  pasta de dados (índice, cache, temporários)
    * @param {string} o.rclonePath
    * @param {(cfg:object)=>void} o.saveConfig  persiste config (segredos já cifrados pelo main)
-   * @param {object} o.config   config atual {apiId, apiHash, session, channel, letter, cacheSizeGB, lastBackupMsgId}
+   * @param {object} o.config   config atual {apiId, apiHash, session, channel, ponto, cacheSizeGB, lastBackupMsgId}
    */
   constructor({ dataDir, rclonePath, config, saveConfig, log, onState }) {
     this.dataDir = dataDir;
@@ -49,7 +49,7 @@ class Engine {
     this.server = null;
     this.mounter = new Mounter({ rclonePath, cacheDir: path.join(this._pastaCache(), 'cache'), log: this.log });
     this.mounter.onUnexpectedExit = () => { this.miniaturas.parar(); this.log('The drive was unmounted unexpectedly.'); this._emit(); };
-    this.miniaturas = new Miniaturas({ dir: dataDir, index: this.index, letra: () => (this.mounter.mode === 'rclone' ? this.mounter.letter : null), log: this.log, onChange: () => this._emit() });
+    this.miniaturas = new Miniaturas({ dir: dataDir, index: this.index, letra: () => (this.mounter.mode === 'rclone' ? this.mounter.ponto : null), log: this.log, onChange: () => this._emit() });
     this.user = null;
     // reconectando | desconectado | aguardando-qr | aguardando-codigo | aguardando-senha | conectado | montado
     this.status = this.config.session && this._api() ? 'reconectando' : 'desconectado';
@@ -63,7 +63,10 @@ class Engine {
   _pastaCache() { return this.config.pastaCache || this.dataDir; }
   _limitePrevias() { const mb = this.config.cachePreviasMB; return mb === undefined || mb === null ? 1024 : Math.max(0, Number(mb) || 0); }
 
-  async refreshLetters() { this._letters = await freeLetters(this.mounter.letter); this._emit(); return this._letters; }
+  /** Pasta onde a unidade é montada (a pessoa pode trocar em Opções). */
+  ponto() { return this.config.ponto || pontoPadrao(); }
+
+  async refreshPonto() { this._ponto = this.ponto(); this._emit(); return this._ponto; }
 
   _emit() { clearTimeout(this._emitT); this._emitT = setTimeout(() => this.onState(this.state()), 100); }
 
@@ -78,15 +81,14 @@ class Engine {
       phone: this._phone || '',
       qr: this.qr,
       channel: this.config.channel ? { title: this.config.channel.title } : null,
-      mounted: this.mounter.letter ? { letter: this.mounter.letter, mode: this.mounter.mode } : null,
-      letter: this.config.letter || 'T',
+      mounted: this.mounter.ponto ? { ponto: this.mounter.ponto, mode: this.mounter.mode } : null,
+      ponto: this.ponto(),
       cacheSizeGB: this.config.cacheSizeGB || 10,
       modoEnvio: this.config.modoEnvio === 'cache' ? 'cache' : 'direto',
       pastaCache: this._pastaCache(),
       cachePreviasMB: this._limitePrevias(),
       cifra: this._cifraInfo(),
-      freeLetters: this._letters || [],
-      winfsp: winfspInstalled(),
+      fusivel: fusivelOk(),
       rclone: this.mounter.hasRclone(),
       stats: s,
       activity: this._atividadeVisivel(),
@@ -595,21 +597,16 @@ class Engine {
     this.log('Local server ready on port', this.server.port);
   }
 
-  async mount(letter) {
+  async mount(ponto) {
     if (!this.server) throw new Error('Sign in to Telegram first.');
-    if (this.mounter.letter) return this.state();
-    if (letter) { this.config.letter = letter; this.saveConfig(this.config); }
-    else {
-      // automático: usa a letra salva (padrão T) ou a primeira livre a partir do fim
-      const livres = await freeLetters();
-      const pref = this.config.letter || 'T';
-      if (!livres.includes(pref) && livres.length) { this.config.letter = livres.includes('T') ? 'T' : livres[livres.length - 1]; this.saveConfig(this.config); }
-    }
-    const r = await this.mounter.mount({ letter: this.config.letter || 'T', port: this.server.port, token: this.token, label: 'Tele2Drive', cacheSizeGB: this.config.cacheSizeGB, comCache: this.config.modoEnvio === 'cache' });
+    if (this.mounter.ponto) return this.state();
+    const alvo = String(ponto || this.config.ponto || pontoPadrao()).trim() || pontoPadrao();
+    if (alvo !== this.config.ponto) { this.config.ponto = alvo; this.saveConfig(this.config); }
+    const r = await this.mounter.mount({ ponto: alvo, port: this.server.port, token: this.token, label: 'Tele2Drive', cacheSizeGB: this.config.cacheSizeGB, comCache: this.config.modoEnvio === 'cache' });
     this.status = 'montado';
     if (r.mode === 'rclone' && this.config.miniaturas !== false) this.miniaturas.iniciar();
     this._limparDisco(r.mode === 'rclone' && this.config.modoEnvio === 'cache');
-    this.log(`Drive ${r.letter}: mounted (${r.mode === 'rclone' ? 'full mode' : 'native mode'}).`);
+    this.log(`Drive mounted at ${r.ponto} (${r.mode === 'rclone' ? 'full mode' : 'native mode'}).`);
     this._emit();
     return this.state();
   }
@@ -702,7 +699,7 @@ class Engine {
       }
     }
     this._emit();
-    return remontar && !!this.mounter.letter;
+    return remontar && !!this.mounter.ponto;
   }
 
   _scheduleBackup() {
