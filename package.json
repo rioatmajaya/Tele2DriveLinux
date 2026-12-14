@@ -3,6 +3,7 @@
   "version": "0.11.1",
   "description": "Tele2Drive - use Telegram as an unlimited drive",
   "main": "main.js",
+  "desktopName": "tele2drive.desktop",
   "author": "dimzfrantic",
   "license": "SEE LICENSE IN LICENSE",
   "private": true,
