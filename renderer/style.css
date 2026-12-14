@@ -71,8 +71,9 @@ button:disabled { opacity: .5; cursor: wait; }
 .barra i { display: block; height: 100%; background: linear-gradient(90deg, var(--azul), var(--azul-claro)); }
 .disco.montado .barra i { background: linear-gradient(90deg, var(--azul), var(--verde)); }
 .disco-acoes { display: flex; flex-direction: column; gap: 8px; min-width: 180px; }
-.letra { flex-direction: row; align-items: center; justify-content: space-between; }
+.letra { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
 .letra select { width: 80px; }
+.letra .ponto { color: var(--azul-claro); font-family: ui-monospace, monospace; font-size: 11px; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; unicode-bidi: plaintext; text-align: left; }
 
 .grade { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
 .numero { background: var(--painel); border: 1px solid var(--borda); border-radius: 14px; padding: 14px 16px; }

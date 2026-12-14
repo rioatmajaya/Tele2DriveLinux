@@ -6,6 +6,7 @@ let telaAtual = 'unidade';
 let aba = 'qr';
 let qrPedido = false;
 let editandoChave = false;   // public build: user asked to change the key from the login screen
+let pontoEscolhido;          // pasta escolhida na interface (undefined = usa a salva)
 
 const fmt = (b) => {
   if (!b) return '0 B';
@@ -83,26 +84,21 @@ function render(s) {
   // drive panel
   const m = s.mounted;
   $('disco').classList.toggle('montado', !!m);
-  $('discoTitulo').textContent = m ? `Tele2Drive (${m.letter}:)` : 'Tele2Drive';
-  $('discoSub').textContent = m ? 'Mounted — open it in File Explorer like a normal drive' : (logado ? 'Ready to mount' : 'Disconnected');
+  $('discoTitulo').textContent = 'Tele2Drive';
+  $('discoSub').textContent = m ? 'Mounted — it opens like any other folder' : (logado ? 'Ready to mount' : 'Disconnected');
   $('discoUso').textContent = `${fmt(s.stats.bytes)} used · unlimited space`;
   $('btMontar').classList.toggle('oculto', !!m);
   $('btAbrir').classList.toggle('oculto', !m);
   $('btDesmontar').classList.toggle('oculto', !m);
-  $('letra').disabled = !!m;
-  const sel = $('letra');
-  const letras = [...new Set([...(m ? [m.letter] : []), ...s.freeLetters])].sort();
-  const atual = m ? m.letter : (sel.value || s.letter);
-  if (sel.dataset.l !== letras.join()) {
-    sel.innerHTML = letras.map((L) => `<option value="${L}">${L}:</option>`).join('');
-    sel.dataset.l = letras.join();
-  }
-  sel.value = letras.includes(atual) ? atual : (letras.includes(s.letter) ? s.letter : letras[letras.length - 1] || '');
+  $('btPonto').classList.toggle('oculto', !!m);
+  const ponto = (m ? m.ponto : (pontoEscolhido || s.ponto)) || '';
+  $('pontoAtual').textContent = ponto;
+  $('pontoAtual').title = ponto;
   $('nArq').textContent = s.stats.files.toLocaleString('en-US');
   $('nPastas').textContent = s.stats.dirs.toLocaleString('en-US');
   $('nUso').textContent = fmt(s.stats.bytes);
   $('nModo').textContent = m ? (m.mode === 'rclone' ? 'Full' : 'Native') : '—';
-  $('avisoWinfsp').classList.toggle('oculto', s.winfsp);
+  $('avisoFuse').classList.toggle('oculto', s.fusivel !== false);
   if (s.channel) $('nomeCanal').textContent = s.channel.title;
   const mi = s.miniaturas;
   $('infoMiniaturas').textContent = !mi || !mi.ligado ? 'Off.' : !s.mounted ? 'Starts when the drive is mounted.'
@@ -181,13 +177,18 @@ for (const [inp, bt] of [['tel', 'btCodigo'], ['cod', 'btEntrar'], ['senha', 'bt
 
 $('btMontar').onclick = async () => {
   toast('Mounting the drive...');
-  if (await chamar($('btMontar'), 'montar', $('letra').value)) toast('Drive mounted! Open File Explorer.');
+  if (await chamar($('btMontar'), 'montar', pontoEscolhido || undefined)) toast('Drive mounted! Open the folder to use it.');
 };
 $('btAbrir').onclick = () => api.abrirUnidade();
 $('btOutraConta').onclick = () => { qrPedido = false; api.pararReconexao(); };
-$('btWinfsp').onclick = async () => { toast('Installing WinFsp... confirm the Windows prompt.'); if (await chamar($('btWinfsp'), 'instalarWinfsp')) toast('WinFsp installed! The drive now accepts files of any size.'); };
+$('btPonto').onclick = async () => {
+  const p = await api.escolherPonto();
+  if (!p) return;
+  pontoEscolhido = p;
+  $('pontoAtual').textContent = p;
+  $('pontoAtual').title = p;
+};
 $('btDesmontar').onclick = () => chamar($('btDesmontar'), 'desmontar');
-$('letra').addEventListener('focus', () => api.letras());
 
 let pastaCacheEscolhida; // undefined = unchanged; '' = default
 const modoEscolhido = () => (document.querySelector('input[name=modoEnvio]:checked') || {}).value || 'direto';
