@@ -10,7 +10,7 @@ const crypto = require('crypto');
 const assert = require('assert');
 const { IndexStore } = require('../src/index-store');
 const { DriveServer } = require('../src/webdav');
-const { Mounter, freeLetters } = require('../src/mount');
+const { Mounter } = require('../src/mount');
 
 class FakeStorage {
   constructor(dir) { this.dir = dir; this.n = 1; this.uploads = 0; this.deleted = []; fs.mkdirSync(dir, { recursive: true }); }
@@ -54,17 +54,19 @@ const sha = (b) => crypto.createHash('sha1').update(b).digest('hex');
   console.log('OK: HTTP (PROPFIND, MKCOL, PUT, Range, MOVE, token)');
 
   // 2) montagem real
-  const letter = (await freeLetters()).reverse()[0];
-  const mounter = new Mounter({ rclonePath: path.join(__dirname, '..', 'vendor', 'rclone.exe'), cacheDir: path.join(base, 'cache'), log: (...a) => console.log(...a) });
-  const m = await mounter.mount({ letter, port, token, label: 'TeleDiscoTeste', cacheSizeGB: 1 });
+  const rcloneExe = path.join(__dirname, '..', 'vendor', 'rclone.exe');
+  const rcloneBin = fs.existsSync(rcloneExe) ? rcloneExe : path.join(__dirname, '..', 'vendor', 'rclone');
+  const ponto = path.join(base, 'montagem');
+  const mounter = new Mounter({ rclonePath: rcloneBin, cacheDir: path.join(base, 'cache'), log: (...a) => console.log(...a) });
+  const m = await mounter.mount({ ponto, port, token, label: 'TeleDiscoTeste', cacheSizeGB: 1 });
   console.log('montado', m);
   try {
-    const root = `${letter}:\\`;
+    const root = ponto;
     const ls = await fsp.readdir(root);
     assert.deepStrictEqual(ls, ['Pasta A']);
     const got = await fsp.readFile(path.join(root, 'Pasta A', 'renomeado.bin'));
     assert.strictEqual(sha(got), sha(data), 'leitura pela unidade difere');
-    console.log('OK: leitura pela unidade', letter);
+    console.log('OK: leitura pela unidade', ponto);
 
     await fsp.mkdir(path.join(root, 'Nova Pasta', 'Sub'), { recursive: true });
     const big = crypto.randomBytes(12 * 1024 * 1024);

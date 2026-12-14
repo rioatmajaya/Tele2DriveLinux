@@ -7,6 +7,9 @@ const fs = require('fs');
 const { TelegramStorage, regiaoIconesPE } = require('../src/telegram');
 const { Miniaturas } = require('../src/miniaturas');
 
+// Este teste depende do shell do Windows (regedit.exe, electron.exe, cache de miniaturas do Windows).
+if (process.platform !== 'win32') { console.log('SKIP: Windows-only test (shell icons / thumbcache).'); process.exit(0); }
+
 const MB = 1024 * 1024;
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tdicones-'));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
